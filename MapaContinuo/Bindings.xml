@@ -1,0 +1,5 @@
+<Bindings>
+	<Binding name="MAPACONTINUO_TOGGLE" header="MAPACONTINUO">
+		MapaContinuo_Toggle()
+	</Binding>
+</Bindings>

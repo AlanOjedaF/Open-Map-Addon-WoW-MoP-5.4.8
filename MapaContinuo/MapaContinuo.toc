@@ -1,0 +1,19 @@
+## Interface: 50400
+## Title: Mapa Continuo
+## Notes: Seamless world map with zoom and pan. Inspired by OpenMap.
+## Notes-esES: Mapa del mundo continuo, con zoom y desplazamiento. Inspirado en OpenMap.
+## Notes-esMX: Mapa del mundo continuo, con zoom y desplazamiento. Inspirado en OpenMap.
+## Version: 1.4.0
+## X-License: GPL-3.0
+## OptionalDeps: NPCMapa, TomTom
+## SavedVariables: MapaContinuoDB
+
+Datos.lua
+Nombres.lua
+Rutas.lua
+Datos_Misiones.lua
+Datos_MisionesNombres.lua
+Misiones.lua
+Datos_Jefes.lua
+Jefes.lua
+MapaContinuo.lua
