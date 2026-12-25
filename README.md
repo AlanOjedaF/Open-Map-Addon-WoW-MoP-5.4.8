@@ -1,4 +1,4 @@
-# Open Map - Addon de WoW MoP 5.4.8
+# Addon de WoW MoP 5.4.8
 
 Addons para World of Warcraft: Mists of Pandaria **5.4.8 (18414)**.
 
