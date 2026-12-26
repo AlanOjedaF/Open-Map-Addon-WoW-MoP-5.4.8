@@ -4,7 +4,7 @@ Addons para World of Warcraft: Mists of Pandaria **5.4.8 (18414)**.
 
 | Addon | Versión | Descripción |
 |---|---|---|
-| [MapaContinuo](MapaContinuo) | 1.4.0 | Mapa del mundo continuo, con zoom y desplazamiento |
+| [MapaContinuo](MapaContinuo) | 1.5.0 | Mapa del mundo continuo, con zoom y desplazamiento |
 
 ## MapaContinuo
 

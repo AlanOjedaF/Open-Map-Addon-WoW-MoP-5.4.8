@@ -27,12 +27,16 @@ local AZEROTH, OUTLAND, LOCAL = 1, 2, 3
 local MAX_ZOOM = { 57000, 17500, 4000 } -- pixeles por unidad
 
 local db
-local frame, view, layer
+local frame, view
+local layer -- el terreno: se coloca una vez y el zoom solo le cambia la escala
+local marks -- iconos y nombres, que no cambian de tamano
 local scene = AZEROTH
 local cx, cy, zoom = 0.5, ASPECT / 2, 1000
 local targetZoom, anchorX, anchorY
-local originX, originY = 0, 0 -- punto de la escena en el centro de "layer"
-local dirty = true
+local originX, originY = 0, 0 -- punto de la escena en el centro de "marks"
+local marksZoom = 1           -- zoom con el que se eligieron los iconos
+local dirty = true            -- hay que volver a elegir los iconos
+local fresh = true            -- ademas ha cambiado la escena: hay que volver a poner el terreno
 local localMap = {}           -- mapa de la escena 3
 local opening = false         -- falta centrar el mapa recien abierto
 
@@ -109,6 +113,9 @@ end
 -- zonas, que tienen muchas mas piezas, uno solo para no multiplicar las texturas.
 local SMOOTH = { { 0, 0 }, { 0.33, 0.25 }, { 0.67, 0.75 }, { 1, 1 } }
 local LINEAR = { { 0, 0 }, { 1, 1 } }
+local Feather
+do
+
 local CORNER_ROWS = 3 -- filas por tramo en las esquinas, donde cambian las dos direcciones
 
 -- Tramos { desde, hasta, opacidad inicial, opacidad final } de un eje
@@ -140,7 +147,7 @@ local function AddCell(list, t, x1, y1, x2, y2, orient, a1, a2)
 		(x1 - t[2]) * u, (y1 - t[3]) * v, orient, a1, a2 }
 end
 
-local function Feather(tiles, crop, ramp)
+function Feather(tiles, crop, ramp)
 	local list = {}
 	local across, down = BuildBands(crop[1], crop[3], crop[5], ramp), BuildBands(crop[2], crop[4], crop[6], ramp)
 	for i = 1, #tiles do
@@ -170,9 +177,12 @@ local function Feather(tiles, crop, ramp)
 	return list
 end
 
+end
+
 -- Las zonas no tienen marco: solo se suaviza el corte de la hoja
 local SHEET = { 0, 0, 1002, 668, 60, 60 }
 
+local LOCAL_RECT = { x = 0, y = 0, w = 1, h = ASPECT }
 local worldTiles = BuildTiles(WORLD_MAP_PATH .. "World\\World")
 local continents, zones, zoneByID = {}, {}, {}
 
@@ -195,6 +205,17 @@ local function LoadData()
 		if a.kind ~= b.kind then return a.kind < b.kind end
 		return a.id < b.id
 	end)
+	-- Donde dos zonas se enciman, siempre queda arriba la misma
+	for i = 1, #zones do
+		local a = zones[i]
+		a.sub = a.kind == 2 and 7 or -8
+		for j = 1, a.kind == 2 and 0 or i - 1 do
+			local b = zones[j]
+			if a.scene == b.scene and a.x < b.x + b.w and b.x < a.x + a.w and a.y < b.y + b.h and b.y < a.y + a.h then
+				a.sub = math.min(6, math.max(a.sub, b.sub + 1))
+			end
+		end
+	end
 end
 
 -- Las piezas se preparan la primera vez que se ve la zona
@@ -215,60 +236,299 @@ end
 -- Dibujo
 ------------------------------------------------------------
 
-local pools = {}
 local labels, labelCount = {}, 0
 local pins, pinCount = {}, 0
 local halfW, halfH = 1, 1
-
-local LAYERS = { world = { "BACKGROUND", 0 }, cont = { "BACKGROUND", 1 }, zone = { "BORDER", 0 }, city = { "BORDER", 1 } }
-for name in pairs(LAYERS) do pools[name] = { used = 0, last = 0 } end
-
-local function GetTexture(name)
-	local pool = pools[name]
-	pool.used = pool.used + 1
-	local tex = pool[pool.used]
-	if not tex then
-		tex = layer:CreateTexture(nil, LAYERS[name][1])
-		tex:SetDrawLayer(LAYERS[name][1], LAYERS[name][2])
-		pool[pool.used] = tex
-	end
-	return tex
-end
 
 local function OnScreen(x1, y1, x2, y2)
 	return x2 > -halfW and x1 < halfW and y2 > -halfH and y1 < halfH
 end
 
--- Dibuja las piezas de un mapa que ocupa el rectangulo "map" de la escena
-local function DrawTiles(poolName, map, tiles, alpha)
-	local left, top = (map.x - originX) * zoom, (map.y - originY) * zoom
-	local sx, sy = map.w * zoom / 1002, map.h * zoom / 668
-	if not OnScreen(left, top, left + map.w * zoom, top + map.h * zoom) then return end
-	for i = 1, #tiles do
-		local t = tiles[i]
-		local x, y, w, h = left + t[2] * sx, top + t[3] * sy, t[4] * sx, t[5] * sy
-		if OnScreen(x, y, x + w, y + h) then
-			local tex = GetTexture(poolName)
-			if tex.path ~= t[1] then
-				tex:SetTexture(t[1])
-				tex.path = t[1]
-			end
-			tex:SetTexCoord(t[8] or 0, t[6], t[9] or 0, t[7])
-			tex:SetWidth(w)
-			tex:SetHeight(h)
-			tex:ClearAllPoints()
-			tex:SetPoint("TOPLEFT", layer, "CENTER", x, -y)
-			-- Siempre con degradado, aunque sea plano: SetAlpha y el degradado se pisan entre si.
-			-- En vertical el primer color es el de abajo
-			local a1, a2 = (t[11] or 1) * alpha, (t[12] or 1) * alpha
-			if t[10] == "HORIZONTAL" then
-				tex:SetGradientAlpha("HORIZONTAL", 1, 1, 1, a1, 1, 1, 1, a2)
-			else
-				tex:SetGradientAlpha("VERTICAL", 1, 1, 1, a2, 1, 1, 1, a1)
-			end
-			tex:Show()
+------------------------------------------------------------
+-- Terreno
+------------------------------------------------------------
+
+-- Cada pieza se coloca una sola vez, con el tamano que tendria a este zoom; despues, acercar o
+-- mover el mapa es escalar o mover la capa entera
+local BASE = { 10000, 5000, 1500 }
+local FRAME_TIME = 4  -- milisegundos por fotograma para poner piezas nuevas mientras se usa el mapa
+local FRESH_TIME = 30 -- lo mismo, al abrir el mapa o saltar a otro sitio
+
+local NeedsTerrain, StartTerrain, RunTerrain, UpdateAlphas, ClampCenter -- lo que usa el resto
+local jobCount = 0 -- mapas que faltan por recorrer
+
+do
+
+local LAYERS = { world = "BACKGROUND", cont = "BACKGROUND", zone = "BORDER", city = "BORDER" }
+local pools = {}
+for name in pairs(LAYERS) do
+	-- shown: texturas a la vista. free[first..last]: cola de las que se pueden reutilizar
+	pools[name] = { shown = {}, free = {}, first = 1, last = 0, alpha = 1, draw = LAYERS[name] }
+end
+
+-- Siempre con degradado, aunque sea plano: SetAlpha y el degradado se pisan entre si.
+-- En vertical el primer color es el de abajo
+local function Shade(tex, alpha)
+	local t = tex.tile
+	local a1, a2 = (t[11] or 1) * alpha, (t[12] or 1) * alpha
+	if t[10] == "HORIZONTAL" then
+		tex:SetGradientAlpha("HORIZONTAL", 1, 1, 1, a1, 1, 1, 1, a2)
+	else
+		tex:SetGradientAlpha("VERTICAL", 1, 1, 1, a2, 1, 1, 1, a1)
+	end
+	tex.alpha = alpha
+end
+
+-- Una textura libre; se empieza por la que lleva mas tiempo sin usarse
+local function GetTexture(pool)
+	while pool.first <= pool.last do
+		local tex = pool.free[pool.first]
+		pool.free[pool.first] = nil
+		pool.first = pool.first + 1
+		tex.queued = nil
+		if not tex.visible then
+			tex.tile.tex = nil
+			return tex
 		end
 	end
+	return layer:CreateTexture(nil, pool.draw)
+end
+
+-- Una pieza que ya estuvo a la vista conserva su textura y solo hay que mostrarla
+local function ShowTile(pool, map, t, sub)
+	local tex = t.tex
+	if not tex then
+		tex = GetTexture(pool)
+		tex.tile, t.tex = t, tex
+		if tex.path ~= t[1] then
+			tex:SetTexture(t[1])
+			tex.path = t[1]
+		end
+		if tex.sub ~= sub then
+			tex:SetDrawLayer(pool.draw, sub)
+			tex.sub = sub
+		end
+		local base = BASE[scene]
+		local sx, sy = map.w * base / 1002, map.h * base / 668
+		tex:SetTexCoord(t[8] or 0, t[6], t[9] or 0, t[7])
+		local left, top, width, height = map.x * base + t[2] * sx, map.y * base + t[3] * sy, t[4] * sx, t[5] * sy
+		tex:SetWidth(width)
+		tex:SetHeight(height)
+		tex:SetPoint("TOPLEFT", layer, "TOPLEFT", left, -top)
+		tex.left, tex.top, tex.right, tex.bottom = left, top, left + width, top + height
+		tex.alpha = nil
+	end
+	if tex.alpha ~= pool.alpha then Shade(tex, pool.alpha) end
+	tex.visible = true
+	tex:Show()
+	pool.shown[#pool.shown + 1] = tex
+	return tex
+end
+
+-- Opacidad de continentes, zonas y ciudades a un zoom
+local function Alphas(z)
+	if scene == LOCAL then return 0, 1, 0 end
+	-- Terrallende es un solo continente; su zoom equivale a otro mas alto en Azeroth
+	if scene == OUTLAND then z = z * 3.27 end
+	return scene == OUTLAND and 1 or Fade(z, 1200, 2400), Fade(z, 2600, 5500), Fade(z, 8500, 15000)
+end
+
+local function SetPoolAlpha(name, alpha)
+	local pool = pools[name]
+	-- Los cambios que no se notan se dejan pasar
+	if alpha == pool.alpha or math.abs(alpha - pool.alpha) < 0.06 and alpha > 0 and alpha < 1 then return end
+	pool.alpha = alpha
+	for i = 1, #pool.shown do Shade(pool.shown[i], alpha) end
+end
+
+function UpdateAlphas()
+	local cont, zone, city = Alphas(zoom)
+	SetPoolAlpha("cont", cont)
+	SetPoolAlpha("zone", zone)
+	SetPoolAlpha("city", city)
+end
+
+-- Centro mas cercano a x, y que no se sale de la escena con el zoom z
+function ClampCenter(x, y, z)
+	local limitX = math.min(0.5, view:GetWidth() / 2 / z)
+	local limitY = math.min(ASPECT / 2, view:GetHeight() / 2 / z)
+	return Clamp(x, limitX, 1 - limitX), Clamp(y, limitY, ASPECT - limitY)
+end
+
+-- Parte de la escena que se ve ahora y la que se vera al terminar el acercamiento. Con "detail",
+-- al acercar solo cuenta la segunda: las zonas de alrededor van a salir de la ventana
+local function VisibleArea(detail)
+	local w, h = view:GetWidth() / 2, view:GetHeight() / 2
+	local x1, y1, x2, y2 = cx - w / zoom, cy - h / zoom, cx + w / zoom, cy + h / zoom
+	if targetZoom then
+		local x, y = ClampCenter(cx + anchorX / zoom - anchorX / targetZoom, cy + anchorY / zoom - anchorY / targetZoom, targetZoom)
+		if detail and targetZoom > zoom then x1, y1, x2, y2 = 1, 1, 0, 0 end
+		x1, x2 = math.min(x1, x - w / targetZoom), math.max(x2, x + w / targetZoom)
+		y1, y2 = math.min(y1, y - h / targetZoom), math.max(y2, y + h / targetZoom)
+	end
+	return math.max(x1, 0), math.max(y1, 0), math.min(x2, 1), math.min(y2, ASPECT)
+end
+
+-- Partes de la escena con el terreno puesto o poniendose: el fondo y las zonas y ciudades
+local wide, detail = {}, {}
+local jobs = {}               -- { area, pool, mapa, piezas }
+local job, jobTile, pass = 1, 1, 0
+local leftovers = false       -- quedan piezas de sobra por quitar
+
+local function AddJob(area, poolName, map, tiles)
+	if map.x > area.x2 or map.x + map.w < area.x1 or map.y > area.y2 or map.y + map.h < area.y1 then return end
+	jobCount = jobCount + 1
+	local j = jobs[jobCount]
+	if not j then
+		j = {}
+		jobs[jobCount] = j
+	end
+	j.area, j.pool, j.map, j.tiles = area, pools[poolName], map, tiles
+end
+
+local function SetArea(area)
+	local x1, y1, x2, y2 = VisibleArea(area == detail)
+	local extra = area == detail and 0.15 or 0.3 -- las zonas llevan muchas mas piezas que el fondo
+	local mx, my = (x2 - x1) * extra, (y2 - y1) * extra
+	area.x1, area.y1 = math.max(0, x1 - mx), math.max(0, y1 - my)
+	area.x2, area.y2 = math.min(1, x2 + mx), math.min(ASPECT, y2 + my)
+end
+
+-- Si falta terreno a la vista o, con el mapa quieto, sobra mucho fuera de ella
+local function BadArea(area)
+	local x1, y1, x2, y2 = VisibleArea(area == detail)
+	local most = area == detail and 1.7 or 2.5
+	return x1 < area.x1 or y1 < area.y1 or x2 > area.x2 or y2 > area.y2
+		or not targetZoom and (area.x2 - area.x1 > most * (x2 - x1) or area.y2 - area.y1 > most * (y2 - y1))
+end
+
+function NeedsTerrain()
+	if fresh or leftovers and not targetZoom then return true end
+	local cont, zone, city = Alphas(targetZoom or zoom)
+	if (cont > 0) ~= wide.cont or (zone > 0) ~= detail.zone or (city > 0) ~= detail.city then return true end
+	return BadArea(wide) or zone > 0 and BadArea(detail)
+end
+
+-- Quita las piezas que no se han usado en la ultima pasada. A medio acercar se quedan las que
+-- todavia estan a la vista
+local function Sweep(moving)
+	local base = BASE[scene]
+	local w, h = view:GetWidth() / 2 / zoom, view:GetHeight() / 2 / zoom
+	local x1, y1, x2, y2 = (cx - w) * base, (cy - h) * base, (cx + w) * base, (cy + h) * base
+	leftovers = false
+	for _, pool in pairs(pools) do
+		local shown, kept = pool.shown, 0
+		for i = 1, #shown do
+			local tex = shown[i]
+			shown[i] = nil
+			local keep = tex.pass == pass
+			if not keep and moving and tex.left < x2 and tex.right > x1 and tex.top < y2 and tex.bottom > y1 then
+				keep, leftovers = true, true
+			end
+			if keep then
+				kept = kept + 1
+				shown[kept] = tex
+			else
+				tex:Hide()
+				tex.visible = nil
+				if not tex.queued then
+					tex.queued = true
+					pool.last = pool.last + 1
+					pool.free[pool.last] = tex
+				end
+			end
+		end
+	end
+end
+
+-- Prepara la lista de mapas; las piezas las va poniendo RunTerrain
+function StartTerrain()
+	SetArea(wide)
+	SetArea(detail)
+	local cont, zone, city = Alphas(targetZoom or zoom)
+	wide.cont, detail.zone, detail.city = cont > 0, zone > 0, city > 0
+	jobCount, job, jobTile, pass = 0, 1, 1, pass + 1
+	if wide.scene ~= scene or wide.map ~= localMap then Sweep() end -- nada de lo anterior sirve
+	wide.scene, wide.map = scene, localMap
+	if scene == LOCAL then
+		AddJob(wide, "world", LOCAL_RECT, localMap.tiles)
+		if localMap.pieces then AddJob(detail, "zone", LOCAL_RECT, localMap.pieces) end
+		return
+	end
+	if scene == AZEROTH then AddJob(wide, "world", LOCAL_RECT, worldTiles) end
+	if wide.cont then
+		for _, c in pairs(continents) do
+			if c.scene == scene then AddJob(wide, "cont", c, c.tiles) end
+		end
+	end
+	for i = 1, #zones do
+		local z = zones[i]
+		if z.scene == scene and (z.kind == 2 and detail.city or z.kind ~= 2 and detail.zone) then
+			AddJob(detail, z.kind == 2 and "city" or "zone", z)
+		end
+	end
+end
+
+-- Pone las piezas que faltan durante "limit" milisegundos como mucho; el resto queda para el
+-- siguiente fotograma. Al terminar quita las que sobran
+function RunTerrain(limit)
+	local start = debugprofilestop()
+	while job <= jobCount do
+		local j = jobs[job]
+		local area, map, tiles = j.area, j.map, j.tiles or ZoneTiles(j.map)
+		local left, right = (area.x1 - map.x) / map.w * 1002, (area.x2 - map.x) / map.w * 1002
+		local top, bottom = (area.y1 - map.y) / map.h * 668, (area.y2 - map.y) / map.h * 668
+		for i = jobTile, #tiles do
+			local t = tiles[i]
+			if t[2] < right and t[2] + t[4] > left and t[3] < bottom and t[3] + t[5] > top then
+				local tex = t.tex
+				if tex and tex.visible then
+					tex.pass = pass
+				else
+					ShowTile(j.pool, map, t, map.sub or j.pool == pools.cont and 1 or 0).pass = pass
+					if debugprofilestop() - start > limit then
+						jobTile = i + 1
+						return
+					end
+				end
+			end
+		end
+		job, jobTile = job + 1, 1
+		if debugprofilestop() - start > limit then return end
+	end
+	jobCount = 0
+	Sweep(targetZoom)
+end
+
+end
+
+-- Lleva las dos capas a la posicion y el zoom actuales
+local function MoveLayers()
+	local base = BASE[scene]
+	layer:SetScale(zoom / base)
+	layer:SetPoint("TOPLEFT", view, "CENTER", -cx * base, cy * base) -- en unidades de la propia capa
+	marks:SetPoint("CENTER", view, "CENTER", (originX - cx) * zoom, (cy - originY) * zoom)
+end
+
+------------------------------------------------------------
+-- Iconos y nombres
+------------------------------------------------------------
+
+-- Coloca un icono a x, y pixeles del centro y recuerda que punto de la escena es
+local function Place(mark, x, y)
+	mark.sx, mark.sy = originX + x / zoom, originY + y / zoom
+	mark:SetPoint("CENTER", marks, "CENTER", x, -y)
+end
+
+local function Replace(list, count)
+	for i = 1, count do
+		local mark = list[i]
+		mark:SetPoint("CENTER", marks, "CENTER", (mark.sx - originX) * zoom, (originY - mark.sy) * zoom)
+	end
+end
+
+local function SetLevel(pin, level)
+	if pin:GetFrameLevel() ~= level then pin:SetFrameLevel(level) end
 end
 
 local function DrawLabel(text, x, y, size, r, g, b)
@@ -277,14 +537,19 @@ local function DrawLabel(text, x, y, size, r, g, b)
 	labelCount = labelCount + 1
 	local label = labels[labelCount]
 	if not label then
-		label = layer:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+		label = marks:CreateFontString(nil, "OVERLAY", "GameFontNormal")
 		labels[labelCount] = label
 	end
-	label:SetFont(STANDARD_TEXT_FONT, size, "OUTLINE")
+	if label.size ~= size then
+		label:SetFont(STANDARD_TEXT_FONT, size, "OUTLINE")
+		label.size = size
+	end
 	label:SetTextColor(r, g, b)
-	label:SetText(text)
-	label:ClearAllPoints()
-	label:SetPoint("CENTER", layer, "CENTER", px, -py)
+	if label.text ~= text then
+		label:SetText(text)
+		label.text = text
+	end
+	Place(label, px, py)
 	label:Show()
 end
 
@@ -369,7 +634,7 @@ local function GetPin()
 	pinCount = pinCount + 1
 	local pin = pins[pinCount]
 	if not pin then
-		pin = CreateFrame("Button", nil, layer)
+		pin = CreateFrame("Button", nil, marks)
 		pin:SetWidth(16)
 		pin:SetHeight(16)
 		pin.texture = pin:CreateTexture(nil, "ARTWORK")
@@ -395,11 +660,12 @@ local function DrawSpawns(map, mapID, level)
 			local cat, faction = NPCMapa.GetNPC(s[1])
 			if NPCMapa.IsVisible(cat, faction) then
 				local pin = GetPin()
-				pin.npc = s[1]
-				NPCMapa.SetPinLook(pin, cat, ES)
-				pin:SetFrameLevel(lvl)
-				pin:ClearAllPoints()
-				pin:SetPoint("CENTER", layer, "CENTER", x, -y)
+				if pin.npc ~= s[1] or pin.es ~= ES then
+					pin.npc, pin.es = s[1], ES
+					NPCMapa.SetPinLook(pin, cat, ES)
+				end
+				SetLevel(pin, lvl)
+				Place(pin, x, y)
 				pin:Show()
 			end
 		end
@@ -466,23 +732,24 @@ local function ColorDot(dot)
 end
 
 local function ColorDots()
-	for i = 1, dotCount do ColorDot(dots[i]) end
+	for i = 1, #dots do ColorDot(dots[i]) end -- tambien los ocultos, que se reutilizan
 end
 
 local function DrawDot(route, x, y)
 	dotCount = dotCount + 1
 	local dot = dots[dotCount]
 	if not dot then
-		dot = layer:CreateTexture(nil, "ARTWORK")
+		dot = marks:CreateTexture(nil, "ARTWORK")
 		dot:SetTexture(ART .. "punto")
 		dot:SetWidth(8)
 		dot:SetHeight(8)
 		dots[dotCount] = dot
 	end
-	dot.route = route
-	ColorDot(dot)
-	dot:ClearAllPoints()
-	dot:SetPoint("CENTER", layer, "CENTER", x, -y)
+	if dot.route ~= route or hovered then
+		dot.route = route
+		ColorDot(dot)
+	end
+	Place(dot, x, y)
 	dot:Show()
 end
 
@@ -570,7 +837,7 @@ local function DrawStop(port)
 	stopCount = stopCount + 1
 	local stop = stops[stopCount]
 	if not stop then
-		stop = CreateFrame("Button", nil, layer)
+		stop = CreateFrame("Button", nil, marks)
 		stop:SetWidth(STOP_SIZE)
 		stop:SetHeight(STOP_SIZE)
 		stop.texture = stop:CreateTexture(nil, "ARTWORK")
@@ -583,10 +850,13 @@ local function DrawStop(port)
 	end
 	stop.px, stop.py, stop.ports = x, y, { port }
 	local kind, faction = port.route.kind, port.route.faction
-	stop.texture:SetTexture(ART .. ROUTE_KINDS[kind][1] .. "_" .. faction:lower())
-	stop:SetFrameLevel(view:GetFrameLevel() + 7) -- encima de los NPC, debajo del jugador
-	stop:ClearAllPoints()
-	stop:SetPoint("CENTER", layer, "CENTER", x, -y)
+	local look = ROUTE_KINDS[kind][1] .. "_" .. faction:lower()
+	if stop.look ~= look then
+		stop.texture:SetTexture(ART .. look)
+		stop.look = look
+	end
+	SetLevel(stop, view:GetFrameLevel() + 7) -- encima de los NPC, debajo del jugador
+	Place(stop, x, y)
 	stop:Show()
 end
 
@@ -620,7 +890,7 @@ local function BossPin_OnEnter(self)
 end
 
 local function CreateBossPin()
-	local pin = CreateFrame("Button", nil, layer)
+	local pin = CreateFrame("Button", nil, marks)
 	pin:SetWidth(BOSS_SIZE)
 	pin:SetHeight(BOSS_SIZE)
 	pin.portrait = pin:CreateTexture(nil, "ARTWORK")
@@ -678,9 +948,8 @@ local function DrawBosses()
 				SetPortrait(pin)
 			end
 			pin.px, pin.py = x, y
-			pin:SetFrameLevel(view:GetFrameLevel() + 6)
-			pin:ClearAllPoints()
-			pin:SetPoint("CENTER", layer, "CENTER", x, -y)
+			SetLevel(pin, view:GetFrameLevel() + 6)
+			Place(pin, x, y)
 			pin:Show()
 		end
 	end
@@ -696,7 +965,6 @@ end
 -- Misiones (los datos estan en Misiones.lua)
 ------------------------------------------------------------
 
-local LOCAL_RECT = { x = 0, y = 0, w = 1, h = ASPECT }
 local CURSOR = "Interface\\Cursor\\"
 local QUEST_ICONS = {
 	available = "Interface\\GossipFrame\\AvailableQuestIcon",
@@ -879,7 +1147,7 @@ local function DrawQuestPin(p, icon)
 	questPinCount = questPinCount + 1
 	local pin = questPins[questPinCount]
 	if not pin then
-		pin = CreateFrame("Button", nil, layer)
+		pin = CreateFrame("Button", nil, marks)
 		pin.texture = pin:CreateTexture(nil, "ARTWORK")
 		pin.texture:SetAllPoints(pin)
 		pin:SetScript("OnEnter", QuestPin_OnEnter)
@@ -888,13 +1156,12 @@ local function DrawQuestPin(p, icon)
 		pin:SetScript("OnMouseUp", QuestPin_OnMouseUp)
 		questPins[questPinCount] = pin
 	end
+	if pin.icon ~= icon then pin.texture:SetTexture(QUEST_ICONS[icon]) end
 	pin.px, pin.py, pin.icon, pin.points = x, y, icon, { p }
-	pin.texture:SetTexture(QUEST_ICONS[icon])
 	pin:SetWidth(20)
 	pin:SetHeight(20)
-	pin:SetFrameLevel(view:GetFrameLevel() + 8)
-	pin:ClearAllPoints()
-	pin:SetPoint("CENTER", layer, "CENTER", x, -y)
+	SetLevel(pin, view:GetFrameLevel() + 8)
+	Place(pin, x, y)
 	pin:Show()
 end
 
@@ -947,15 +1214,14 @@ local function DrawGuide(fromX, fromY)
 				guideCount = guideCount + 1
 				local dot = guideDots[guideCount]
 				if not dot then
-					dot = layer:CreateTexture(nil, "OVERLAY")
+					dot = marks:CreateTexture(nil, "OVERLAY")
 					dot:SetTexture(ART .. "punto")
 					dot:SetVertexColor(0.35, 1, 0.45, 1)
 					dot:SetWidth(10)
 					dot:SetHeight(10)
 					guideDots[guideCount] = dot
 				end
-				dot:ClearAllPoints()
-				dot:SetPoint("CENTER", layer, "CENTER", x + dx * t, -(y + dy * t))
+				Place(dot, x + dx * t, y + dy * t)
 				dot:Show()
 			end
 		end
@@ -1015,9 +1281,7 @@ local function PlaceMarker(marker, rect, x, y)
 		marker:Hide()
 		return
 	end
-	marker:ClearAllPoints()
-	marker:SetPoint("CENTER", layer, "CENTER",
-		(rect.x + x * rect.w - originX) * zoom, -(rect.y + y * rect.h - originY) * zoom)
+	Place(marker, (rect.x + x * rect.w - originX) * zoom, (rect.y + y * rect.h - originY) * zoom)
 	marker:Show()
 end
 
@@ -1028,12 +1292,12 @@ local function UpdateMarkers()
 	PlaceMarker(arrow, rect, x, y)
 	arrow.texture:SetRotation(GetPlayerFacing() or 0)
 	local top = view:GetFrameLevel() + 10
-	arrow:SetFrameLevel(top)
+	SetLevel(arrow, top)
 	for i = 1, 4 do
 		local unit = "party" .. i
 		if UnitExists(unit) and not IsInRaid() then
 			local px, py = GetPlayerMapPosition(unit)
-			party[i]:SetFrameLevel(top)
+			SetLevel(party[i], top)
 			PlaceMarker(party[i], rect, px, py)
 		else
 			party[i]:Hide()
@@ -1050,49 +1314,19 @@ local function FitZoom()
 	return math.min(view:GetWidth(), view:GetHeight() / ASPECT)
 end
 
-local function Layout()
-	local fit = FitZoom()
-	zoom = Clamp(zoom, fit, math.max(fit, MAX_ZOOM[scene]))
-	-- Sin salirse de la escena
-	local limitX = math.min(0.5, view:GetWidth() / 2 / zoom)
-	local limitY = math.min(ASPECT / 2, view:GetHeight() / 2 / zoom)
-	cx = Clamp(cx, limitX, 1 - limitX)
-	cy = Clamp(cy, limitY, ASPECT - limitY)
-
-	originX, originY = cx, cy
-	layer:ClearAllPoints()
-	layer:SetPoint("CENTER", view, "CENTER", 0, 0)
+-- Elige los iconos y nombres que tocan a este zoom y los coloca
+local function DrawMarks()
+	originX, originY, marksZoom = cx, cy, zoom
 	halfW, halfH = view:GetWidth() / 2 + MARGIN, view:GetHeight() / 2 + MARGIN
-
-	for _, pool in pairs(pools) do pool.used = 0 end
 	local oldLabels, oldPins, oldStops, oldDots = labelCount, pinCount, stopCount, dotCount
 	labelCount, pinCount, stopCount, dotCount = 0, 0, 0, 0
 
 	if scene == LOCAL then
-		DrawTiles("world", LOCAL_RECT, localMap.tiles, 1)
-		if localMap.pieces then DrawTiles("zone", LOCAL_RECT, localMap.pieces, 1) end
 		if db.npc then DrawSpawns(LOCAL_RECT, localMap.id, localMap.level) end
 	else
-		-- Terrallende es un solo continente; su zoom equivale a otro mas alto en Azeroth
-		local z = scene == OUTLAND and zoom * 3.27 or zoom
-		local contAlpha = scene == OUTLAND and 1 or Fade(z, 1200, 2400)
-		local zoneAlpha = Fade(z, 2600, 5500)
-		local cityAlpha = Fade(z, 8500, 15000)
-		if scene == AZEROTH then
-			DrawTiles("world", LOCAL_RECT, worldTiles, 1)
-		end
-		-- Sin el marco ya no se enciman, asi que se dibujan todos los que caben en la ventana
-		for _, c in pairs(continents) do
-			if contAlpha > 0 and c.scene == scene then DrawTiles("cont", c, c.tiles, contAlpha) end
-		end
-
 		for i = 1, #zones do
 			local zone = zones[i]
 			if zone.scene == scene then
-				local alpha = zone.kind == 2 and cityAlpha or zoneAlpha
-				if alpha > 0 then
-					DrawTiles(zone.kind == 2 and "city" or "zone", zone, ZoneTiles(zone), alpha)
-				end
 				local px = zone.w * zoom
 				if zone.kind == 1 and px > 110 and px < 2200 then
 					DrawLabel(zone.name, zone.x + zone.w / 2, zone.y + zone.h / 2, px > 400 and 18 or 12, 1, 0.82, 0)
@@ -1101,22 +1335,19 @@ local function Layout()
 				end
 				-- Los NPC de una ciudad necesitan mas espacio que los de una zona
 				if db.npc and NPCMapa and px > (zone.kind == 2 and 550 or 450) then
-					DrawSpawns(zone, zone.id, zone.level)
+					local left, top = (zone.x - originX) * zoom, (zone.y - originY) * zoom
+					if OnScreen(left, top, left + px, top + zone.h * zoom) then DrawSpawns(zone, zone.id, zone.level) end
 				end
 			end
 		end
 		if scene == AZEROTH and db.routes then DrawRoutes() end
-		if scene == AZEROTH and z < 1500 then
+		if scene == AZEROTH and zoom < 1500 then
 			for _, c in pairs(continents) do
 				if c.scene == scene then DrawLabel(c.name, c.x + c.w / 2, c.y + c.h / 2, 22, 1, 0.82, 0) end
 			end
 		end
 	end
 
-	for _, pool in pairs(pools) do
-		for i = pool.used + 1, pool.last do pool[i]:Hide() end
-		pool.last = pool.used
-	end
 	DrawBosses()
 	DrawQuests()
 	for i = labelCount + 1, oldLabels do labels[i]:Hide() end
@@ -1125,6 +1356,49 @@ local function Layout()
 	for i = dotCount + 1, oldDots do dots[i]:Hide() end
 	UpdateMarkers()
 	dirty = false
+end
+
+-- Mientras dura el acercamiento, los iconos que ya hay solo siguen al terreno
+local function MoveMarks()
+	originX, originY = cx, cy
+	Replace(labels, labelCount)
+	Replace(pins, pinCount)
+	Replace(stops, stopCount)
+	Replace(dots, dotCount)
+	Replace(bossPins, bossPinCount)
+	Replace(questPins, questPinCount)
+	Replace(guideDots, guideCount)
+	if arrow:IsShown() then
+		arrow:SetPoint("CENTER", marks, "CENTER", (arrow.sx - originX) * zoom, (originY - arrow.sy) * zoom)
+	end
+	for i = 1, 4 do
+		local m = party[i]
+		if m:IsShown() then m:SetPoint("CENTER", marks, "CENTER", (m.sx - originX) * zoom, (originY - m.sy) * zoom) end
+	end
+end
+
+-- Pone el mapa al dia despues de moverlo, de acercarlo o de cambiar lo que muestra
+local function Layout(zoomed)
+	local fit = FitZoom()
+	zoom = Clamp(zoom, fit, math.max(fit, MAX_ZOOM[scene]))
+	cx, cy = ClampCenter(cx, cy, zoom)
+	UpdateAlphas()
+	if fresh then
+		layer:SetWidth(BASE[scene])
+		layer:SetHeight(BASE[scene] * ASPECT)
+	end
+	local limit = fresh and FRESH_TIME or FRAME_TIME
+	if NeedsTerrain() then StartTerrain() end
+	fresh = false
+	local change = zoom / marksZoom
+	if dirty or zoomed and (not targetZoom or change > 1.7 or change < 0.6)
+		or not zoomed and (math.abs(originX - cx) * zoom > MARGIN * 0.8 or math.abs(originY - cy) * zoom > MARGIN * 0.8) then
+		DrawMarks()
+	elseif zoomed then
+		MoveMarks()
+	end
+	MoveLayers()
+	if jobCount > 0 then RunTerrain(limit) end
 end
 
 ------------------------------------------------------------
@@ -1156,7 +1430,7 @@ function SetScene(newScene, x, y, z)
 	cx, cy = x or 0.5, y or ASPECT / 2
 	zoom = z or FitZoom()
 	targetZoom = nil
-	dirty = true
+	dirty, fresh = true, true
 	BuildQuestPoints() -- en una mazmorra los puntos se situan en su propio mapa
 end
 
@@ -1301,6 +1575,7 @@ local function OnUpdate(_, elapsed)
 		opening = false
 		FindMe()
 	end
+	local zoomed, moving = false, false
 	if targetZoom then
 		-- Acercamiento suave hacia el cursor
 		local new = zoom + (targetZoom - zoom) * math.min(1, elapsed * 12)
@@ -1309,21 +1584,14 @@ local function OnUpdate(_, elapsed)
 		cy = cy + anchorY / zoom - anchorY / new
 		zoom = new
 		if new == targetZoom then targetZoom = nil end
-		dirty = true
+		zoomed = true
 	elseif dragging then
 		local x, y = Cursor()
 		if x ~= dragX or y ~= dragY then
 			if math.abs(x - dragX) + math.abs(y - dragY) > 2 then moved = true end
 			cx, cy = cx - (x - dragX) / zoom, cy - (y - dragY) / zoom
 			dragX, dragY = x, y
-			-- Mientras quepa en el margen basta con mover la capa entera
-			local ox, oy = (originX - cx) * zoom, (originY - cy) * zoom
-			if math.abs(ox) > MARGIN * 0.8 or math.abs(oy) > MARGIN * 0.8 then
-				dirty = true
-			else
-				layer:ClearAllPoints()
-				layer:SetPoint("CENTER", view, "CENTER", ox, -oy)
-			end
+			moving = true
 		end
 	end
 	questTimer = questTimer + elapsed
@@ -1334,7 +1602,11 @@ local function OnUpdate(_, elapsed)
 		BuildQuestPoints()
 		dirty = true
 	end
-	if dirty then Layout() end
+	if dirty or zoomed or moving then
+		Layout(zoomed)
+	elseif jobCount > 0 then
+		RunTerrain(FRAME_TIME)
+	end
 
 	infoTimer, syncTimer = infoTimer + elapsed, syncTimer + elapsed
 	if infoTimer > 0.1 then
@@ -1410,7 +1682,7 @@ local function MakeCheck(option, getText, anchor, gap)
 end
 
 local function MakeMarker(size, texture)
-	local m = CreateFrame("Frame", nil, layer)
+	local m = CreateFrame("Frame", nil, marks)
 	m:SetWidth(size)
 	m:SetHeight(size)
 	m.texture = m:CreateTexture(nil, "OVERLAY")
@@ -1462,9 +1734,11 @@ local function CreateWindow()
 	child:SetHeight(1)
 	view:SetScrollChild(child)
 	layer = CreateFrame("Frame", nil, child)
-	layer:SetWidth(1)
-	layer:SetHeight(1)
-	layer:SetPoint("CENTER", view, "CENTER", 0, 0)
+	marks = CreateFrame("Frame", nil, child)
+	marks:SetWidth(1)
+	marks:SetHeight(1)
+	marks:SetFrameLevel(layer:GetFrameLevel() + 1)
+	debugprofilestart() -- pone en marcha el reloj que mide el tiempo de RunTerrain
 	view:SetScript("OnMouseDown", function(_, button) StartDrag(button) end)
 	view:SetScript("OnMouseUp", function(_, button) StopDrag(button) end)
 	view:SetScript("OnMouseWheel", OnWheel)
