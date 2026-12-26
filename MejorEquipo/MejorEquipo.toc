@@ -1,0 +1,15 @@
+## Interface: 50400
+## Title: Mejor Equipo
+## Notes: Best gear for your class, spec and level, and how to get it.
+## Notes-esES: El mejor equipo para tu clase, especialización y nivel, y cómo conseguirlo.
+## Notes-esMX: El mejor equipo para tu clase, especialización y nivel, y cómo conseguirlo.
+## Version: 1.1.0
+## X-License: GPL-3.0
+## OptionalDeps: TomTom
+## SavedVariablesPerCharacter: MejorEquipoDB
+
+Datos_Objetos.lua
+Datos_Procedencia.lua
+Pesos.lua
+Nucleo.lua
+Ventana.lua
